@@ -21,14 +21,86 @@ internal enum TrapBlastBehavior
     Fire
 }
 
-// Lifecycle states are Initialize -> Active -> Despawn. Active either despawns after a fatal hit
-// or when it leaves the 0x40-pixel screen margin.
-// Behavior states: subtype/kind 2-7 starts buried in Emerge, waits for the player to cross the
-// configured distance, then bursts out and moves to Aim. Aim waits 0x28 (40) updates, aims toward
-// the player, and either enters Fire or retries after 0x3C (60) updates if its shot points the wrong
-// way. Fire shoots on animation event 2 and returns to Aim on event 1. Kind 1 and unsupported kinds
-// start directly in Aim. HitReaction and ResumePrevious are behavior-table entries, but this object's
-// own transitions do not select them. Animation events and behavior-state changes are separate.
+// Lifecycle (state) and behavior (unk5) are separate; SubState is unk6.
+//
+// Lifecycle FSM:
+//
+//   [Initialize] -- initialization --> [Active] -- fatal hit or outside margin --> [Despawn]
+//                                                                                      |
+//                                                                                 next update
+//                                                                                      v
+//                                                                                  [removed]
+//
+// Behavior FSM (runs only while Active):
+//
+//   kind 2-7
+//      |
+//      v
+//   [Emerge: wait] -- player detection --> [Emerge: burst] -- burst runs --> [Emerge: animate]
+//                                                                               |
+//                                                                        animation 0 event 1
+//                                                                               v
+//   kind 1 or other kinds ----------------------------------------------------> [Aim]
+//                                                                               |
+//                                                  timer zero + facing direction valid
+//                                                                               v
+//                                                                             [Fire]
+//                                                                               |
+//                                                                        animation 2 event 1
+//                                                                               |
+//                                                                               +----> [Aim]
+//
+//   [Aim] -- timer zero + direction invalid --> [Aim] (retry after 60 counts)
+//   [Fire] -- animation 2 event 2 --> [Fire] (play sound and attempt to spawn shot)
+//   [eligible behavior] -- nonfatal hit with reaction --> [HitReaction]
+//       -- reaction timer expires --> [ResumePrevious] -- restore saved behavior --> [behavior]
+//
+// Lifecycle:
+// - Initialize: HP 6, contact damage 3. Kind 2-7 starts in Emerge with animation 0 and
+//   invincibility; kind 1 starts in Aim facing right, and other kinds start in Aim facing left.
+//   Both exposed variants select animation 1. Initialization ends in Active.
+// - Active: run the behavior, then process hits if Unk90 is set, then check the screen bounds.
+//   A fatal hit produces an explosion, debris and a possible item drop, then enters Despawn.
+//   Leaving the 0x40 (64)-pixel screen margin also enters Despawn, without the death effects.
+// - Despawn: clear the listed extension fields and remove the object on the next update.
+//
+// Behaviors and exit triggers (times count enemy updates, not seconds):
+// - HitReaction (0): the shared hit handler runs after an eligible nonfatal weapon hit. Its
+//   reaction-specific timer ends the reaction and selects ResumePrevious.
+// - ResumePrevious (1): restore the behavior saved by the active hit-processing path.
+// - Emerge (2), animation 0:
+//   * SubState 0 waits indefinitely for the player on the facing side: player X < enemy X when
+//     facing left, or player X > enemy X when facing right. Kind 2/3 also requires horizontal
+//     distance < 0x64 (100) pixels; kind 4/5 requires < 0x8C (140); kind 6/7 requires
+//     > 0x28 (40). Even kinds face left and odd kinds face right. Equality does not trigger.
+//   * SubState 1, on the next update, clears invincibility, enables hit processing, spawns
+//     rubble, advances animation 0 once, and enters SubState 2.
+//   * SubState 2 advances animation 0; event 2 plays a sound, and event 1 selects animation 1,
+//     resets SubState to 0 and enters Aim. There is no separate emergence timer.
+// - Aim (3), animation 1: SubState 0 sets Timer to 0x28 (40), then SubState 1 decrements it
+//   once per update. On the update after it reaches zero, aim at the player. A strictly negative
+//   X velocity when facing left or strictly positive X velocity when facing right saves the vector
+//   and selects Fire/animation 2; otherwise reset Timer to 0x3C (60) and retry in the same way.
+// - Fire (4), animation 2: event 2 plays the shot sound and, if a shot slot is free, creates
+//   shot ID 2. Event 1 selects animation 1 and returns to Aim/SubState 0. Both event checks occur
+//   before advancing the animation; the sound is played even when no shot slot is available.
+//
+// Shot ID 2 is updated separately by shot_02_gunner_shot.c, not by this reference class:
+// - The enemy aims at the player's current position when firing, using the newly computed vector
+//   only if its X component points in the facing direction; otherwise it uses the saved aim vector.
+// - set_velocity_from_angle supplies a quantized direction of approximately 1 pixel/update in
+//   16.16 fixed point (0x10000 = 65536). Shot initialization multiplies both components by 3:
+//   actual flight speed is approximately 3 pixels/update (0x30000 = 196608 on an axis).
+//   Positive X moves right; positive Y velocity moves upward. The shot does not home during flight.
+// - Shot initialization offsets its position by -0x12 (-18) pixels for even kinds or +0x12
+//   (+18) for odd kinds, and -2 pixels vertically; it selects animation 8 from this animation table.
+//   It disappears on player contact, a fatal weapon hit, or leaving its 0x20 (32)-pixel screen
+//   margin. In non-demo builds it is also removed in stage 0, substage != 0, at X > 0xF40 (3904).
+//
+// Item: on fatal damage, drop_item_at uses table 0x0E (14) at X - 0x0A (10) pixels for even
+// kinds or X + 0x0A (10) for odd kinds, at the enemy's Y. In non-demo builds, stage 5 suppresses
+// drops. Otherwise the table selects no item 75% of the time, weapon-energy pickup subtype 2
+// (4 energy units) 6.25%, or subtype 3 (16 energy units) 18.75%; allocation can also fail.
 internal sealed class TrapBlast
 {
     public TrapBlastLifecycle Lifecycle;
